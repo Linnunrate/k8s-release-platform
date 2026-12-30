@@ -82,3 +82,7 @@ class ReleaseRead(BaseModel):
     created_by: str | None
     created_at: datetime
     updated_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    error_message: str | None
+    attempt: int
