@@ -1,10 +1,12 @@
+from sqlalchemy import create_engine, select
+
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import app.models  # noqa: F401
 from app.db.base import Base
-from app.models import Application, Environment, Release, Version
+from app.models import Application, Environment, Release, ReleaseLog, Version
 from app.services import release_executor
 from app.services.release_executor import (
     ReleaseExecutionError,
@@ -146,3 +148,47 @@ def test_execute_release_rejects_succeeded(db, monkeypatch):
     db.refresh(rel)
     assert rel.status == "succeeded"
     assert rel.attempt == 0
+
+def test_execute_release_writes_logs(db, monkeypatch):
+    rel = seed_release(db)
+    mock_k8s(monkeypatch)
+
+    execute_release(db, rel.id)
+
+    logs = db.scalars(
+        select(ReleaseLog)
+        .where(ReleaseLog.release_id == rel.id)
+        .order_by(ReleaseLog.id)
+    ).all()
+    assert [x.step for x in logs] == [
+        "start",
+        "namespace",
+        "deployment",
+        "service",
+        "rollout",
+        "success",
+    ]
+    assert all(x.level == "info" for x in logs)
+
+
+def test_failed_release_writes_error_log(db, monkeypatch):
+    rel = seed_release(db)
+
+    def fail_wait(ns, name, timeout_seconds=None):
+        raise RuntimeError("rollout timed out after 3s")
+
+    mock_k8s(monkeypatch, wait=fail_wait)
+
+    with pytest.raises(ReleaseExecutionError):
+        execute_release(db, rel.id, timeout_seconds=3)
+
+    db.refresh(rel)
+    logs = db.scalars(
+        select(ReleaseLog)
+        .where(ReleaseLog.release_id == rel.id)
+        .order_by(ReleaseLog.id)
+    ).all()
+    assert logs[0].step == "start"
+    assert logs[-1].step == "error"
+    assert logs[-1].level == "error"
+    assert "timed out" in logs[-1].message

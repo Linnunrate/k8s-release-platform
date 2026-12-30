@@ -1,14 +1,23 @@
 import re
 
-
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-
-from app.db.session import get_db
-from app.models import Application, Environment, Release, Version
-from app.schemas.release import ReleaseCreate, ReleaseRead, ReleaseUpdate
+from app.core.config import settings
+from app.db.session import SessionLocal, get_db
+from app.models import Application, Environment, Release, ReleaseLog, Version
+from app.schemas.release import (
+    ReleaseCreate,
+    ReleaseLogRead,
+    ReleaseRead,
+    ReleaseUpdate,
+)
+from app.services.release_executor import (
+    ReleaseExecutionError,
+    execute_release,
+)
+from app.services.release_state import ensure_transition
 
 router = APIRouter(prefix="/api/v1/releases", tags=["releases"])
 
@@ -23,6 +32,20 @@ def _get_release(db: Session, release_id: int) -> Release:
     if obj is None:
         raise HTTPException(404, "release not found")
     return obj
+
+
+def _execute_in_background(release_id: int) -> None:
+    db = SessionLocal()
+    try:
+        execute_release(
+            db,
+            release_id,
+            timeout_seconds=settings.rollout_timeout_seconds,
+        )
+    except ReleaseExecutionError:
+        pass
+    finally:
+        db.close()
 
 
 @router.post("", response_model=ReleaseRead, status_code=201)
@@ -76,6 +99,38 @@ def list_releases(
     if status is not None:
         stmt = stmt.where(Release.status == status)
     return db.scalars(stmt.offset(offset).limit(limit)).all()
+
+
+@router.post("/{release_id}/execute", response_model=ReleaseRead, status_code=202)
+def execute_release_endpoint(
+    release_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    release = _get_release(db, release_id)
+    try:
+        ensure_transition(release.status, "running")
+    except ValueError:
+        raise HTTPException(
+            409,
+            f"release cannot be executed from status '{release.status}'",
+        )
+    background_tasks.add_task(_execute_in_background, release_id)
+    return release
+
+
+@router.get("/{release_id}/logs", response_model=list[ReleaseLogRead])
+def list_release_logs(
+    release_id: int,
+    db: Session = Depends(get_db),
+):
+    _get_release(db, release_id)
+    stmt = (
+        select(ReleaseLog)
+        .where(ReleaseLog.release_id == release_id)
+        .order_by(ReleaseLog.id.asc())
+    )
+    return db.scalars(stmt).all()
 
 
 @router.get("/{release_id}", response_model=ReleaseRead)
