@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore"
     )
+    rollout_timeout_seconds: int = 120
+    rollout_poll_interval_seconds: float = 2.0
 
 
 settings = Settings()

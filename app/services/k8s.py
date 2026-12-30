@@ -1,3 +1,4 @@
+import time
 from kubernetes import client, config
 from kubernetes.client.rest import ApiException
 
@@ -95,6 +96,10 @@ def _deployment_summary(dep) -> dict:
         "ready_replicas": (status.ready_replicas or 0) if status else 0,
         "available_replicas": (status.available_replicas or 0) if status else 0,
         "updated_replicas": (status.updated_replicas or 0) if status else 0,
+        "generation": dep.metadata.generation or 0,
+        "observed_generation": (
+            (status.observed_generation or 0) if status else 0
+        ),
     }
 
 
@@ -198,3 +203,116 @@ def get_service(namespace: str, name: str) -> dict:
         name=name, namespace=namespace
     )
     return _service_summary(svc)
+
+class RolloutTimeoutError(RuntimeError):
+    pass
+
+
+def upsert_deployment(
+    namespace: str,
+    name: str,
+    image: str,
+    replicas: int = 1,
+    container_port: int = 80,
+) -> dict:
+    apps = get_apps_v1()
+    try:
+        apps.read_namespaced_deployment(name=name, namespace=namespace)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise
+        return create_deployment(
+            namespace, name, image, replicas=replicas,
+            container_port=container_port,
+        )
+
+    body = {
+        "spec": {
+            "replicas": replicas,
+            "template": {
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "app",
+                            "image": image,
+                            "ports": [{"containerPort": container_port}],
+                        }
+                    ]
+                }
+            },
+        }
+    }
+    dep = apps.patch_namespaced_deployment(
+        name=name, namespace=namespace, body=body
+    )
+    return _deployment_summary(dep)
+
+
+def upsert_service(
+    namespace: str,
+    name: str,
+    app_name: str | None = None,
+    port: int = 80,
+    target_port: int = 80,
+) -> dict:
+    core = get_core_v1()
+    try:
+        svc = core.read_namespaced_service(name=name, namespace=namespace)
+        return _service_summary(svc)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise
+        return create_service(
+            namespace, name, app_name=app_name,
+            port=port, target_port=target_port,
+        )
+
+
+def wait_for_rollout(
+    namespace: str,
+    name: str,
+    timeout_seconds: int | None = None,
+    poll_interval: float | None = None,
+) -> dict:
+    timeout = (
+        settings.rollout_timeout_seconds
+        if timeout_seconds is None
+        else timeout_seconds
+    )
+    interval = (
+        settings.rollout_poll_interval_seconds
+        if poll_interval is None
+        else poll_interval
+    )
+    deadline = time.monotonic() + timeout
+    last = None
+
+    while True:
+        try:
+            last = get_deployment(namespace, name)
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            last = None
+
+        if last is not None:
+            desired = last["replicas"] or 0
+            ready = last["ready_replicas"] or 0
+            updated = last["updated_replicas"] or 0
+            available = last["available_replicas"] or 0
+            observed = last.get("observed_generation") or 0
+            generation = last.get("generation") or 0
+            if (
+                desired > 0
+                and ready >= desired
+                and updated >= desired
+                and available >= desired
+                and observed >= generation
+            ):
+                return last
+
+        if time.monotonic() >= deadline:
+            raise RolloutTimeoutError(
+                f"rollout timed out after {timeout}s: {namespace}/{name}"
+            )
+        time.sleep(interval)
