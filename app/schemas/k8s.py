@@ -26,6 +26,7 @@ class DeploymentRead(BaseModel):
     name: str
     image: str
     replicas: int
+    total_replicas: int = 0
     ready_replicas: int
     available_replicas: int
     updated_replicas: int

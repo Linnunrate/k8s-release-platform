@@ -93,6 +93,7 @@ def _deployment_summary(dep) -> dict:
         "name": dep.metadata.name or "",
         "image": containers[0].image if containers else "",
         "replicas": (spec.replicas or 0) if spec else 0,
+        "total_replicas": (status.replicas or 0) if status else 0,
         "ready_replicas": (status.ready_replicas or 0) if status else 0,
         "available_replicas": (status.available_replicas or 0) if status else 0,
         "updated_replicas": (status.updated_replicas or 0) if status else 0,
@@ -297,6 +298,7 @@ def wait_for_rollout(
 
         if last is not None:
             desired = last["replicas"] or 0
+            total = last.get("total_replicas", 0) or 0
             ready = last["ready_replicas"] or 0
             updated = last["updated_replicas"] or 0
             available = last["available_replicas"] or 0
@@ -304,6 +306,7 @@ def wait_for_rollout(
             generation = last.get("generation") or 0
             if (
                 desired > 0
+                and total == desired
                 and ready >= desired
                 and updated >= desired
                 and available >= desired
