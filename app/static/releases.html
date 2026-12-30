@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>K8s 发布平台 · 发布进度</title>
+  <style>
+    :root {
+      --bg: #0f172a; --panel: #1e293b; --muted: #94a3b8;
+      --text: #e2e8f0; --line: #334155; --blue: #38bdf8;
+      --green: #22c55e; --red: #ef4444; --yellow: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+    .wrap { max-width: 1100px; margin: 0 auto; padding: 24px; }
+    h1 { margin: 0 0 4px; font-size: 24px; }
+    h2 { margin: 0 0 14px; font-size: 16px; }
+    .sub { color: var(--muted); margin-bottom: 20px; }
+    .panel {
+      background: var(--panel); border: 1px solid var(--line);
+      border-radius: 12px; padding: 18px; margin-bottom: 18px;
+    }
+    .head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
+    .head h2 { margin: 0; }
+    .head label { color: var(--muted); font-size: 13px; }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; align-items: end; }
+    label { display: flex; flex-direction: column; gap: 6px; color: var(--muted); font-size: 13px; }
+    select, input[type=number] {
+      background: #0f172a; color: var(--text); border: 1px solid var(--line);
+      border-radius: 8px; padding: 8px 10px; font: inherit;
+    }
+    button {
+      background: #0ea5e9; color: #082f49; border: 0; border-radius: 8px;
+      padding: 9px 14px; font-weight: 600; cursor: pointer;
+    }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    button.ghost { background: #334155; color: var(--text); }
+    .release-list { display: grid; gap: 10px; }
+    .release-card {
+      border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+      background: #172033; cursor: pointer;
+    }
+    .release-card.active { border-color: var(--blue); box-shadow: 0 0 0 1px var(--blue); }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .meta, .hint { color: var(--muted); font-size: 12px; }
+    .badge { padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .badge.pending { background: #334155; color: #e2e8f0; }
+    .badge.running { background: #0c4a6e; color: #7dd3fc; }
+    .badge.succeeded { background: #14532d; color: #86efac; }
+    .badge.failed { background: #7f1d1d; color: #fca5a5; }
+    .badge.rolled_back { background: #4c1d95; color: #c4b5fd; }
+    .error { color: #fca5a5; font-size: 12px; margin-top: 8px; word-break: break-word; }
+    .empty { color: var(--muted); padding: 18px 0; text-align: center; }
+    .logs {
+      background: #0b1220; border: 1px solid var(--line); border-radius: 8px;
+      padding: 10px; margin-top: 14px; max-height: 300px; overflow: auto;
+      font: 12px/1.7 Consolas, monospace;
+    }
+    .log { display: flex; gap: 10px; padding: 2px 0; }
+    .log .step { color: #7dd3fc; min-width: 86px; }
+    .log .time { color: #64748b; min-width: 120px; }
+    .log.error .msg { color: #fca5a5; }
+    .detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 16px; }
+    .detail-grid dt { color: var(--muted); font-size: 12px; }
+    .detail-grid dd { margin: 0; word-break: break-word; }
+    .toast { position: fixed; right: 20px; bottom: 20px; padding: 10px 14px; border-radius: 8px; display: none; }
+    .toast.show { display: block; }
+    .toast.error { background: #7f1d1d; color: #fecaca; }
+    .toast.ok { background: #14532d; color: #bbf7d0; }
+    .spinner {
+      width: 12px; height: 12px; border: 2px solid #38bdf8; border-top-color: transparent;
+      border-radius: 50%; display: inline-block; animation: spin 1s linear infinite;
+      vertical-align: -2px; margin-right: 4px;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (max-width: 760px) { .wrap { padding: 14px; } }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>K8s 发布平台</h1>
+  <div class="sub">发布执行 · 状态跟踪 · 发布日志（页面每 2 秒轮询）</div>
+
+  <section class="panel">
+    <h2>新建发布单</h2>
+    <div class="form-grid">
+      <label>应用
+        <select id="app-select"></select>
+      </label>
+      <label>环境
+        <select id="env-select"></select>
+      </label>
+      <label>版本
+        <select id="ver-select"></select>
+      </label>
+      <label>副本数
+        <input id="replicas" type="number" min="1" max="20" value="1">
+      </label>
+      <button id="create-btn">创建发布单</button>
+    </div>
+    <p id="form-hint" class="hint"></p>
+  </section>
+
+  <section class="panel">
+    <div class="head">
+      <h2>发布单列表</h2>
+      <span>
+        <label style="display:inline;margin-right:10px">
+          <input id="auto-refresh" type="checkbox" checked> 自动刷新
+        </label>
+        <button id="refresh-btn" class="ghost">立即刷新</button>
+      </span>
+    </div>
+    <div id="release-list" class="release-list"></div>
+  </section>
+
+  <section class="panel">
+    <div class="head">
+      <h2>发布进度</h2>
+      <span id="detail-status"></span>
+    </div>
+    <div id="detail-empty" class="empty">请选择一条发布单</div>
+    <div id="detail-body" hidden>
+      <dl class="detail-grid" id="detail-grid"></dl>
+      <div class="logs" id="log-box"></div>
+    </div>
+  </section>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const STATUS = {
+  pending:     { label: "待发布", cls: "pending" },
+  running:     { label: "发布中", cls: "running" },
+  succeeded:   { label: "成功",   cls: "succeeded" },
+  failed:      { label: "失败",   cls: "failed" },
+  rolled_back: { label: "已回滚", cls: "rolled_back" },
+};
+
+const state = {
+  releases: [],
+  selectedId: null,
+  logs: [],
+  busy: false,
+  auto: true,
+};
+
+const $ = (sel) => document.querySelector(sel);
+
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[ch]));
+}
+
+function fmtTime(v) {
+  if (!v) return "—";
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? v : d.toLocaleString();
+}
+
+function statusBadge(status) {
+  const info = STATUS[status] || { label: status, cls: "pending" };
+  return `<span class="badge ${info.cls}">${esc(info.label)}</span>`;
+}
+
+function toast(msg, ok = true) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.className = `toast show ${ok ? "ok" : "error"}`;
+  clearTimeout(toast._timer);
+  toast._timer = setTimeout(() => { el.className = "toast"; }, 2800);
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    try {
+      const data = await res.json();
+      if (data && data.detail) detail = data.detail;
+    } catch (_) {}
+    throw new Error(detail);
+  }
+  if (res.status === 204) return null;
+  return res.json();
+}
+
+function renderList() {
+  const box = $("#release-list");
+  if (!state.releases.length) {
+    box.innerHTML = '<div class="empty">暂无发布单，请先创建</div>';
+    return;
+  }
+  box.innerHTML = state.releases.map((r) => {
+    const canRun = r.status === "pending" || r.status === "failed";
+    return `
+      <article class="release-card ${r.id === state.selectedId ? "active" : ""}" data-id="${r.id}">
+        <div class="row">
+          <strong>#${r.id} ${esc(r.deployment_name || "release")}</strong>
+          ${statusBadge(r.status)}
+        </div>
+        <div class="meta" style="margin-top:6px">
+          ${esc(r.image)} · replicas ${esc(r.replicas)} · attempt ${esc(r.attempt ?? 0)}
+        </div>
+        ${r.error_message ? `<div class="error">${esc(r.error_message)}</div>` : ""}
+        <div class="row" style="margin-top:10px">
+          <span class="hint">更新于 ${fmtTime(r.updated_at)}</span>
+          <span>
+            <button data-action="execute" ${canRun ? "" : "disabled"}>
+              ${r.status === "failed" ? "重试" : "执行发布"}
+            </button>
+          </span>
+        </div>
+      </article>`;
+  }).join("");
+}
+
+function renderDetail() {
+  const rel = state.releases.find((r) => r.id === state.selectedId);
+  const empty = $("#detail-empty");
+  const body = $("#detail-body");
+  const status = $("#detail-status");
+
+  if (!rel) {
+    empty.hidden = false;
+    body.hidden = true;
+    status.innerHTML = "";
+    return;
+  }
+  empty.hidden = true;
+  body.hidden = false;
+  status.innerHTML = rel.status === "running"
+    ? `<span class="spinner"></span>${statusBadge(rel.status)}`
+    : statusBadge(rel.status);
+
+  $("#detail-grid").innerHTML = `
+    <div><dt>发布单</dt><dd>#${rel.id} ${esc(rel.deployment_name || "")}</dd></div>
+    <div><dt>镜像</dt><dd>${esc(rel.image)}</dd></div>
+    <div><dt>副本 / 尝试次数</dt><dd>${esc(rel.replicas)} / attempt ${esc(rel.attempt ?? 0)}</dd></div>
+    <div><dt>开始</dt><dd>${fmtTime(rel.started_at)}</dd></div>
+    <div><dt>结束</dt><dd>${fmtTime(rel.finished_at)}</dd></div>
+    <div><dt>错误信息</dt><dd>${rel.error_message ? esc(rel.error_message) : "—"}</dd></div>
+  `;
+}
+
+function renderLogs() {
+  const box = $("#log-box");
+  if (!state.logs.length) {
+    box.innerHTML = '<div class="hint">暂无日志</div>';
+    return;
+  }
+  box.innerHTML = state.logs.map((l) => `
+    <div class="log ${l.level === "error" ? "error" : ""}">
+      <span class="time">${fmtTime(l.created_at)}</span>
+      <span class="step">${esc(l.step)}</span>
+      <span class="msg">${esc(l.message)}</span>
+    </div>`).join("");
+}
+
+async function refresh(showError = false) {
+  try {
+    const list = await api("/api/v1/releases?limit=50");
+    state.releases = list;
+    if (state.selectedId !== null && !list.some((r) => r.id === state.selectedId)) {
+      state.selectedId = null;
+    }
+    if (state.selectedId === null && list.length) {
+      state.selectedId = list[0].id;
+    }
+    renderList();
+    renderDetail();
+
+    if (state.selectedId !== null) {
+      state.logs = await api(`/api/v1/releases/${state.selectedId}/logs`);
+    } else {
+      state.logs = [];
+    }
+    renderLogs();
+  } catch (err) {
+    if (showError) toast(err.message, false);
+  }
+}
+
+async function executeRelease(id) {
+  try {
+    await api(`/api/v1/releases/${id}/execute`, { method: "POST" });
+    state.selectedId = id;
+    toast(`发布单 #${id} 已触发`);
+    await refresh(true);
+  } catch (err) {
+    toast(err.message, false);
+  }
+}
+
+async function loadVersions() {
+  const appId = $("#app-select").value;
+  const verSelect = $("#ver-select");
+  if (!appId) {
+    verSelect.innerHTML = '<option value="">请选择版本</option>';
+    return;
+  }
+  try {
+    const versions = await api(`/api/v1/applications/${appId}/versions`);
+    verSelect.innerHTML = versions.length
+      ? versions.map((v) => `<option value="${v.id}">${esc(v.version)} · ${esc(v.image)}</option>`).join("")
+      : '<option value="">该应用暂无版本</option>';
+  } catch (err) {
+    toast(err.message, false);
+  }
+}
+
+async function loadForm() {
+  const [apps, envs] = await Promise.all([
+    api("/api/v1/applications"),
+    api("/api/v1/environments"),
+  ]);
+  $("#app-select").innerHTML = apps.length
+    ? apps.map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("")
+    : '<option value="">暂无应用</option>';
+  $("#env-select").innerHTML = envs.length
+    ? envs.map((e) => `<option value="${e.id}">${esc(e.name)} (${esc(e.namespace)})</option>`).join("")
+    : '<option value="">暂无环境</option>';
+
+  if (apps.length) {
+    await loadVersions();
+  } else {
+    $("#ver-select").innerHTML = '<option value="">暂无版本</option>';
+    $("#create-btn").disabled = true;
+    $("#form-hint").textContent = "请先通过 /api/v1/applications、/api/v1/environments 创建基础数据。";
+  }
+}
+
+async function createRelease() {
+  const appId = Number($("#app-select").value);
+  const envId = Number($("#env-select").value);
+  const verId = Number($("#ver-select").value);
+  const replicas = Number($("#replicas").value || 1);
+
+  if (!appId || !envId || !verId) {
+    toast("请先选择应用、环境、版本", false);
+    return;
+  }
+  try {
+    const rel = await api("/api/v1/releases", {
+      method: "POST",
+      body: JSON.stringify({
+        application_id: appId,
+        environment_id: envId,
+        version_id: verId,
+        replicas,
+      }),
+    });
+    state.selectedId = rel.id;
+    toast(`已创建发布单 #${rel.id}`);
+    await refresh(true);
+  } catch (err) {
+    toast(err.message, false);
+  }
+}
+
+$("#release-list").addEventListener("click", async (e) => {
+  const card = e.target.closest(".release-card");
+  if (!card) return;
+  const id = Number(card.dataset.id);
+  const btn = e.target.closest("button[data-action]");
+  if (btn && btn.dataset.action === "execute") {
+    e.stopPropagation();
+    await executeRelease(id);
+    return;
+  }
+  state.selectedId = id;
+  await refresh(true);
+});
+
+$("#refresh-btn").addEventListener("click", () => refresh(true));
+$("#auto-refresh").addEventListener("change", (e) => { state.auto = e.target.checked; });
+$("#create-btn").addEventListener("click", createRelease);
+$("#app-select").addEventListener("change", loadVersions);
+
+async function tick() {
+  if (!state.auto || state.busy) return;
+  state.busy = true;
+  try { await refresh(false); } finally { state.busy = false; }
+}
+
+(async function init() {
+  try {
+    await loadForm();
+    await refresh(true);
+  } catch (err) {
+    toast(err.message, false);
+  }
+  setInterval(tick, 2000);
+})();
+</script>
+</body>
+</html>
