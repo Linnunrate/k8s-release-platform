@@ -104,26 +104,36 @@ def _deployment_summary(dep) -> dict:
     }
 
 
+def _deployment_labels(app_name: str, track: str | None = None) -> dict:
+    labels = {"app": app_name}
+    if track:
+        labels["track"] = track
+    return labels
+
+
 def create_deployment(
     namespace: str,
     name: str,
     image: str,
     replicas: int = 1,
     container_port: int = 80,
+    app_name: str | None = None,
+    track: str | None = None,
 ) -> dict:
+    labels = _deployment_labels(app_name or name, track)
     body = {
         "apiVersion": "apps/v1",
         "kind": "Deployment",
         "metadata": {
             "name": name,
             "namespace": namespace,
-            "labels": {"app": name},
+            "labels": labels,
         },
         "spec": {
             "replicas": replicas,
-            "selector": {"matchLabels": {"app": name}},
+            "selector": {"matchLabels": labels},
             "template": {
-                "metadata": {"labels": {"app": name}},
+                "metadata": {"labels": labels},
                 "spec": {
                     "containers": [
                         {
@@ -147,6 +157,25 @@ def get_deployment(namespace: str, name: str) -> dict:
         name=name, namespace=namespace
     )
     return _deployment_summary(dep)
+
+
+def get_deployment_optional(namespace: str, name: str) -> dict | None:
+    try:
+        return get_deployment(namespace, name)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise
+        return None
+
+
+def delete_deployment(namespace: str, name: str) -> None:
+    try:
+        get_apps_v1().delete_namespaced_deployment(
+            name=name, namespace=namespace
+        )
+    except ApiException as exc:
+        if exc.status != 404:
+            raise
 
 
 def _service_summary(svc) -> dict:
@@ -215,6 +244,8 @@ def upsert_deployment(
     image: str,
     replicas: int = 1,
     container_port: int = 80,
+    app_name: str | None = None,
+    track: str | None = None,
 ) -> dict:
     apps = get_apps_v1()
     try:
@@ -225,22 +256,28 @@ def upsert_deployment(
         return create_deployment(
             namespace, name, image, replicas=replicas,
             container_port=container_port,
+            app_name=app_name, track=track,
         )
 
+    template = {
+        "spec": {
+            "containers": [
+                {
+                    "name": "app",
+                    "image": image,
+                    "ports": [{"containerPort": container_port}],
+                }
+            ]
+        }
+    }
+    if app_name is not None or track is not None:
+        template["metadata"] = {
+            "labels": _deployment_labels(app_name or name, track)
+        }
     body = {
         "spec": {
             "replicas": replicas,
-            "template": {
-                "spec": {
-                    "containers": [
-                        {
-                            "name": "app",
-                            "image": image,
-                            "ports": [{"containerPort": container_port}],
-                        }
-                    ]
-                }
-            },
+            "template": template,
         }
     }
     dep = apps.patch_namespaced_deployment(
