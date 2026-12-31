@@ -13,7 +13,11 @@ class ReleaseStatus(str, Enum):
 
 ALLOWED_TRANSITIONS: dict[ReleaseStatus, set[ReleaseStatus]] = {
     ReleaseStatus.PENDING: {ReleaseStatus.RUNNING},
-    ReleaseStatus.RUNNING: {ReleaseStatus.SUCCEEDED, ReleaseStatus.FAILED},
+    ReleaseStatus.RUNNING: {
+        ReleaseStatus.SUCCEEDED,
+        ReleaseStatus.FAILED,
+        ReleaseStatus.ROLLED_BACK,
+    },
     ReleaseStatus.FAILED: {ReleaseStatus.RUNNING, ReleaseStatus.ROLLED_BACK},
     ReleaseStatus.SUCCEEDED: {ReleaseStatus.ROLLED_BACK},
     ReleaseStatus.ROLLED_BACK: set(),
@@ -30,4 +34,3 @@ def can_transition(current: str, target: str) -> bool:
 def ensure_transition(current: str, target: str) -> None:
     if not can_transition(current, target):
         raise ValueError(f"invalid release transition: {current} -> {target}")
-

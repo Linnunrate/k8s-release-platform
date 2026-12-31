@@ -71,6 +71,7 @@ def create_release(payload: ReleaseCreate, db: Session = Depends(get_db)):
         version_id=version.id,
         image=payload.image or version.image,
         replicas=payload.replicas,
+        strategy=payload.strategy,
         status="pending",
         deployment_name=name,
         service_name=name,
