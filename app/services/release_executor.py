@@ -11,6 +11,11 @@ from app.services.k8s import (
     upsert_service,
     wait_for_rollout,
 )
+from app.services.release_locks import (
+    ReleaseLockError,
+    acquire_release_lock,
+    release_release_lock,
+)
 from app.services.release_state import ensure_transition
 
 
@@ -226,6 +231,7 @@ def apply_gray_stage(
         )
         if percent == 100:
             _log(db, release.id, "success", "release succeeded")
+            release_release_lock(db, release.application_id, release.id)
         return release
     except Exception as exc:
         release.status = "failed"
@@ -234,7 +240,101 @@ def apply_gray_stage(
         db.commit()
         db.refresh(release)
         _log(db, release.id, "error", str(exc), level="error")
+        release_release_lock(db, release.application_id, release.id)
         raise ReleaseExecutionError(str(exc)) from exc
+
+
+def rollback_release(
+    db: Session,
+    release_id: int,
+    timeout_seconds: int | None = None,
+) -> Release:
+    """Roll a canary release back to its stable Deployment.
+
+    Stable is scaled to the original replica count, canary is scaled to 0,
+    and the release enters the terminal ROLLED_BACK state.
+    """
+    release = db.get(Release, release_id)
+    if release is None:
+        raise ReleaseExecutionError("release not found")
+    if (release.strategy or "rolling") != "canary":
+        raise ReleaseExecutionError(
+            "only canary releases can be rolled back"
+        )
+    if release.status == "rolled_back":
+        return release
+    if release.status not in ("running", "succeeded", "failed"):
+        raise ReleaseExecutionError(
+            f"release cannot be rolled back from status '{release.status}'"
+        )
+    if not release.stable_deployment or not release.canary_deployment:
+        raise ReleaseExecutionError(
+            "canary deployments are not initialized for this release"
+        )
+    try:
+        ensure_transition(release.status, "rolled_back")
+    except ValueError as exc:
+        raise ReleaseExecutionError(str(exc)) from exc
+
+    env = db.get(Environment, release.environment_id)
+    if env is None:
+        raise ReleaseExecutionError("environment not found")
+
+    name = release.deployment_name or f"release-{release.id}"
+    stable_name = release.stable_deployment
+    canary_name = release.canary_deployment
+    stable = get_deployment_optional(env.namespace, stable_name)
+    if stable is None:
+        raise ReleaseExecutionError(
+            f"stable deployment not found: {stable_name}"
+        )
+    old_image = stable["image"]
+    canary = get_deployment_optional(env.namespace, canary_name)
+    canary_image = (canary or {}).get("image") or release.image
+
+    _log(
+        db, release.id, "rollback",
+        f"rollback started: stable={stable_name} image={old_image} "
+        f"replicas={release.replicas}, canary={canary_name} replicas=0",
+    )
+    upsert_deployment(
+        env.namespace, stable_name, old_image, release.replicas,
+        app_name=name, track="stable",
+    )
+    _log(
+        db, release.id, "stable",
+        f"deployment {stable_name} image={old_image} "
+        f"replicas={release.replicas} track=stable",
+    )
+    upsert_deployment(
+        env.namespace, canary_name, canary_image, 0,
+        app_name=name, track="canary",
+    )
+    _log(
+        db, release.id, "canary",
+        f"deployment {canary_name} scaled to 0 track=canary",
+    )
+    try:
+        wait_for_rollout(
+            env.namespace, stable_name, timeout_seconds=timeout_seconds
+        )
+    except Exception as exc:
+        _log(db, release.id, "error", str(exc), level="error")
+        raise ReleaseExecutionError(str(exc)) from exc
+
+    release.status = "rolled_back"
+    release.rolled_back_at = _now()
+    release.finished_at = _now()
+    db.commit()
+    db.refresh(release)
+    _log(db, release.id, "rollout", f"rollout succeeded for {stable_name}")
+    _log(
+        db, release.id, "rolled_back",
+        f"release rolled back: stable={stable_name} "
+        f"replicas={release.replicas}, canary replicas=0",
+    )
+    release_release_lock(db, release.application_id, release.id)
+    return release
 
 
 def execute_release(
@@ -254,6 +354,11 @@ def execute_release(
     env = db.get(Environment, release.environment_id)
     if env is None:
         raise ReleaseExecutionError("environment not found")
+
+    try:
+        acquire_release_lock(db, release.application_id, release.id)
+    except ReleaseLockError as exc:
+        raise ReleaseExecutionError(str(exc)) from exc
 
     name = release.deployment_name or f"release-{release.id}"
     service_name = release.service_name or name
@@ -308,6 +413,7 @@ def execute_release(
         _log(
             db, release.id, "error", str(exc), level="error"
         )
+        release_release_lock(db, release.application_id, release.id)
         raise ReleaseExecutionError(str(exc)) from exc
 
     release.status = "succeeded"
@@ -315,4 +421,5 @@ def execute_release(
     db.commit()
     db.refresh(release)
     _log(db, release.id, "success", "release succeeded")
+    release_release_lock(db, release.application_id, release.id)
     return release
