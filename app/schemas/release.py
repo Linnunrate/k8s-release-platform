@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -59,6 +60,7 @@ class ReleaseCreate(BaseModel):
     version_id: int
     replicas: int = Field(default=1, ge=1, le=20)
     image: str | None = Field(default=None, min_length=1, max_length=255)
+    strategy: Literal["rolling", "canary"] = "rolling"
     created_by: str | None = Field(default="devops", max_length=100)
 
 
@@ -86,6 +88,12 @@ class ReleaseRead(BaseModel):
     finished_at: datetime | None
     error_message: str | None
     attempt: int
+    strategy: str = "rolling"
+    gray_stage: int = 0
+    stable_deployment: str | None = None
+    canary_deployment: str | None = None
+    rolled_back_at: datetime | None = None
+
 
 class ReleaseLogRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -96,3 +104,7 @@ class ReleaseLogRead(BaseModel):
     level: str
     message: str
     created_at: datetime
+
+
+class GrayRequest(BaseModel):
+    percent: Literal[10, 50, 100]

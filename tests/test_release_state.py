@@ -9,6 +9,7 @@ from app.services.release_state import can_transition, ensure_transition
         ("pending", "running"),
         ("running", "succeeded"),
         ("running", "failed"),
+        ("running", "rolled_back"),
         ("failed", "running"),
         ("succeeded", "rolled_back"),
     ],

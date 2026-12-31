@@ -82,7 +82,7 @@
 <body>
 <div class="wrap">
   <h1>K8s 发布平台</h1>
-  <div class="sub">发布执行 · 状态跟踪 · 发布日志（页面每 2 秒轮询）</div>
+  <div class="sub">发布执行 · 灰度晋级/回滚 · 状态跟踪 · 发布日志（页面每 2 秒轮询）</div>
 
   <section class="panel">
     <h2>新建发布单</h2>
@@ -95,6 +95,12 @@
       </label>
       <label>版本
         <select id="ver-select"></select>
+      </label>
+      <label>策略
+        <select id="strategy-select">
+          <option value="rolling">滚动发布（rolling）</option>
+          <option value="canary">灰度发布（canary）</option>
+        </select>
       </label>
       <label>副本数
         <input id="replicas" type="number" min="1" max="20" value="1">
@@ -200,7 +206,12 @@ function renderList() {
     return;
   }
   box.innerHTML = state.releases.map((r) => {
-    const canRun = r.status === "pending" || r.status === "failed";
+    const isCanary = r.strategy === "canary";
+    const canRun = r.status === "pending" || (r.status === "failed" && !isCanary);
+    const canGray = isCanary && r.status === "running";
+    const canRollback = isCanary
+      && ["running", "succeeded", "failed"].includes(r.status)
+      && !!r.stable_deployment;
     return `
       <article class="release-card ${r.id === state.selectedId ? "active" : ""}" data-id="${r.id}">
         <div class="row">
@@ -209,11 +220,15 @@ function renderList() {
         </div>
         <div class="meta" style="margin-top:6px">
           ${esc(r.image)} · replicas ${esc(r.replicas)} · attempt ${esc(r.attempt ?? 0)}
+          · ${isCanary ? `canary · 灰度 ${esc(r.gray_stage ?? 0)}%` : "rolling"}
         </div>
         ${r.error_message ? `<div class="error">${esc(r.error_message)}</div>` : ""}
         <div class="row" style="margin-top:10px">
           <span class="hint">更新于 ${fmtTime(r.updated_at)}</span>
           <span>
+            ${canGray ? `<button data-action="gray50" ${(r.gray_stage ?? 0) >= 50 ? "disabled" : ""}>灰度 50%</button>` : ""}
+            ${canGray ? `<button data-action="gray100" ${(r.gray_stage ?? 0) >= 100 ? "disabled" : ""}>灰度 100%</button>` : ""}
+            ${canRollback ? '<button data-action="rollback" class="ghost">回滚</button>' : ""}
             <button data-action="execute" ${canRun ? "" : "disabled"}>
               ${r.status === "failed" ? "重试" : "执行发布"}
             </button>
@@ -244,9 +259,12 @@ function renderDetail() {
   $("#detail-grid").innerHTML = `
     <div><dt>发布单</dt><dd>#${rel.id} ${esc(rel.deployment_name || "")}</dd></div>
     <div><dt>镜像</dt><dd>${esc(rel.image)}</dd></div>
+    <div><dt>策略</dt><dd>${esc(rel.strategy || "rolling")}（灰度 ${esc(rel.gray_stage ?? 0)}%）</dd></div>
     <div><dt>副本 / 尝试次数</dt><dd>${esc(rel.replicas)} / attempt ${esc(rel.attempt ?? 0)}</dd></div>
+    <div><dt>stable / canary 部署</dt><dd>${esc(rel.stable_deployment || "—")} / ${esc(rel.canary_deployment || "—")}</dd></div>
     <div><dt>开始</dt><dd>${fmtTime(rel.started_at)}</dd></div>
     <div><dt>结束</dt><dd>${fmtTime(rel.finished_at)}</dd></div>
+    <div><dt>回滚时间</dt><dd>${fmtTime(rel.rolled_back_at)}</dd></div>
     <div><dt>错误信息</dt><dd>${rel.error_message ? esc(rel.error_message) : "—"}</dd></div>
   `;
 }
@@ -300,6 +318,32 @@ async function executeRelease(id) {
   }
 }
 
+async function grayRelease(id, percent) {
+  try {
+    await api(`/api/v1/releases/${id}/gray`, {
+      method: "POST",
+      body: JSON.stringify({ percent }),
+    });
+    state.selectedId = id;
+    toast(`发布单 #${id} 灰度 ${percent}% 已提交`);
+    await refresh(true);
+  } catch (err) {
+    toast(err.message, false);
+  }
+}
+
+async function rollbackRelease(id) {
+  if (!window.confirm(`确认回滚发布单 #${id}？stable 将恢复到发布前状态。`)) return;
+  try {
+    await api(`/api/v1/releases/${id}/rollback`, { method: "POST" });
+    state.selectedId = id;
+    toast(`发布单 #${id} 已触发回滚`);
+    await refresh(true);
+  } catch (err) {
+    toast(err.message, false);
+  }
+}
+
 async function loadVersions() {
   const appId = $("#app-select").value;
   const verSelect = $("#ver-select");
@@ -343,9 +387,14 @@ async function createRelease() {
   const envId = Number($("#env-select").value);
   const verId = Number($("#ver-select").value);
   const replicas = Number($("#replicas").value || 1);
+  const strategy = $("#strategy-select").value;
 
   if (!appId || !envId || !verId) {
     toast("请先选择应用、环境、版本", false);
+    return;
+  }
+  if (strategy === "canary" && replicas < 10) {
+    toast("canary 灰度发布需要副本数 ≥ 10（才能按 10%/50%/100% 拆分）", false);
     return;
   }
   try {
@@ -356,6 +405,7 @@ async function createRelease() {
         environment_id: envId,
         version_id: verId,
         replicas,
+        strategy,
       }),
     });
     state.selectedId = rel.id;
@@ -371,10 +421,24 @@ $("#release-list").addEventListener("click", async (e) => {
   if (!card) return;
   const id = Number(card.dataset.id);
   const btn = e.target.closest("button[data-action]");
-  if (btn && btn.dataset.action === "execute") {
+  if (btn) {
     e.stopPropagation();
-    await executeRelease(id);
-    return;
+    if (btn.dataset.action === "execute") {
+      await executeRelease(id);
+      return;
+    }
+    if (btn.dataset.action === "gray50") {
+      await grayRelease(id, 50);
+      return;
+    }
+    if (btn.dataset.action === "gray100") {
+      await grayRelease(id, 100);
+      return;
+    }
+    if (btn.dataset.action === "rollback") {
+      await rollbackRelease(id);
+      return;
+    }
   }
   state.selectedId = id;
   await refresh(true);

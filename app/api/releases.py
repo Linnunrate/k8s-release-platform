@@ -8,6 +8,7 @@ from app.core.config import settings
 from app.db.session import SessionLocal, get_db
 from app.models import Application, Environment, Release, ReleaseLog, Version
 from app.schemas.release import (
+    GrayRequest,
     ReleaseCreate,
     ReleaseLogRead,
     ReleaseRead,
@@ -15,8 +16,11 @@ from app.schemas.release import (
 )
 from app.services.release_executor import (
     ReleaseExecutionError,
+    apply_gray_stage,
     execute_release,
+    rollback_release,
 )
+from app.services.release_locks import ReleaseLockError, acquire_release_lock
 from app.services.release_state import ensure_transition
 
 router = APIRouter(prefix="/api/v1/releases", tags=["releases"])
@@ -71,6 +75,7 @@ def create_release(payload: ReleaseCreate, db: Session = Depends(get_db)):
         version_id=version.id,
         image=payload.image or version.image,
         replicas=payload.replicas,
+        strategy=payload.strategy,
         status="pending",
         deployment_name=name,
         service_name=name,
@@ -115,8 +120,44 @@ def execute_release_endpoint(
             409,
             f"release cannot be executed from status '{release.status}'",
         )
+    try:
+        acquire_release_lock(db, release.application_id, release.id)
+    except ReleaseLockError as exc:
+        raise HTTPException(409, str(exc))
     background_tasks.add_task(_execute_in_background, release_id)
     return release
+
+
+@router.post("/{release_id}/gray", response_model=ReleaseRead)
+def promote_gray_release(
+    release_id: int,
+    payload: GrayRequest,
+    db: Session = Depends(get_db),
+):
+    try:
+        return apply_gray_stage(
+            db,
+            release_id,
+            payload.percent,
+            timeout_seconds=settings.rollout_timeout_seconds,
+        )
+    except ReleaseExecutionError as exc:
+        raise HTTPException(409, str(exc))
+
+
+@router.post("/{release_id}/rollback", response_model=ReleaseRead)
+def rollback_release_endpoint(
+    release_id: int,
+    db: Session = Depends(get_db),
+):
+    try:
+        return rollback_release(
+            db,
+            release_id,
+            timeout_seconds=settings.rollout_timeout_seconds,
+        )
+    except ReleaseExecutionError as exc:
+        raise HTTPException(409, str(exc))
 
 
 @router.get("/{release_id}/logs", response_model=list[ReleaseLogRead])
